@@ -148,6 +148,10 @@ exports.setBusinessMemberPassword = stockMembers.setBusinessMemberPassword;
 exports.deleteBusinessMember      = stockMembers.deleteBusinessMember;
 exports.syncStockMemberAccess     = stockMembers.syncStockMemberAccess;
 
+// ---- Stock Manager: los pedidos que vencen sin venderse ----
+// Programada, no la llama nadie: devuelve la mercadería al stock.
+exports.expirePedidos = require('./stock/pedidos').expirePedidos;
+
 /**
  * setAdminClaim — callable that grants or revokes the `admin` custom claim
  * on a target user. Only existing admins may call it.
