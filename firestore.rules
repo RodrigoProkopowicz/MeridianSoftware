@@ -195,7 +195,9 @@ service cloud.firestore {
     //   - el depósito, cargando un movimiento a mano;
     //   - la venta, al emitir una factura o un remito — descuenta el stock y deja
     //     el movimiento en la MISMA transacción que el comprobante;
-    //   - la anulación con reversión, que hace el camino inverso.
+    //   - la anulación con reversión, que hace el camino inverso;
+    //   - un pedido, que aparta la mercadería o la devuelve: además de la
+    //     cantidad escribe cuánto queda apartado (`reserved`).
     //
     // Si esas escrituras exigieran `stock.manage`, ni el rol Ventas podría
     // facturar ni un empleado de depósito sin permiso de editar productos podría
@@ -260,6 +262,27 @@ service cloud.firestore {
     // y el comprobante tampoco puede nacer anulado en nombre de otro.
     function cancelledBySigner() {
       return request.resource.data.get('cancelledBy', request.auth.uid) == request.auth.uid;
+    }
+
+    // ---- Pedidos: qué puede pasarle a uno pendiente ----
+    // Cambiarle el vencimiento, cancelarlo o venderlo. Lo pedido no se reescribe,
+    // y el cierre queda firmado por quien lo hizo y con la hora del servidor.
+    // `expired` no está: vencerlo es de la función programada `expirePedidos`.
+    function movesPedido() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let next = request.resource.data.get('status', null);
+      let closing = ['status', 'closedAt', 'closedBy', 'updatedAt'];
+      let signed = request.resource.data.get('closedAt', null) == request.time
+                   && request.resource.data.get('closedBy', null) == request.auth.uid;
+      return (next == 'pending' && changed.hasOnly(['expiresAt', 'updatedAt']) && pedidoExpiryOK())
+             || (next == 'cancelled' && signed && changed.hasOnly(closing.concat(['closeReason'])))
+             || (next == 'sold' && signed && changed.hasOnly(closing.concat(['remitoId', 'remitoNumber']))
+                 && isNonEmptyString(request.resource.data.get('remitoId', null), 128));
+    }
+
+    function pedidoExpiryOK() {
+      return request.resource.data.get('expiresAt', null) == null
+             || request.resource.data.expiresAt is timestamp;
     }
 
     match /businesses/{businessId} {
@@ -333,12 +356,12 @@ service cloud.firestore {
                          && isNonEmptyString(request.resource.data.name, 200)
                          && request.resource.data.size() < 30;
         // Editar el producto es de `stock.manage`. Quien mueve stock (depósito o
-        // venta) solo puede tocar la cantidad, y nada más.
+        // venta) solo puede tocar la cantidad y lo reservado, y nada más.
         allow update: if (can(businessId, 'stock.manage')
                            && request.resource.data.size() < 30)
                         || (movesStock(businessId)
                             && request.resource.data.diff(resource.data)
-                                 .affectedKeys().hasOnly(['quantity', 'updatedAt']));
+                                 .affectedKeys().hasOnly(['quantity', 'reserved', 'updatedAt']));
         allow delete: if can(businessId, 'stock.delete');
       }
 
@@ -492,6 +515,25 @@ service cloud.firestore {
                             && resource.data.get('invoiceId', null) == null
                             && request.resource.data.diff(resource.data)
                                  .affectedKeys().hasOnly(['invoiceId', 'updatedAt']))
+                        || isAdmin();
+        allow delete: if isAdmin();
+      }
+
+      // ---- pedidos (mercadería reservada a un cliente) ----
+      // Un pedido es un remito que todavía no salió: lo carga, lo vende y lo
+      // cancela quien puede emitirlos. Cerrado (vendido, cancelado o vencido) no
+      // cambia más. El stock que aparta lo cubre `movesStock()`.
+      match /pedidos/{pedidoId} {
+        allow read:   if can(businessId, 'sales.view');
+        allow create: if can(businessId, 'remitos.create')
+                         && request.resource.data.userId == request.auth.uid
+                         && request.resource.data.status == 'pending'
+                         && pedidoExpiryOK()
+                         && request.resource.data.size() < 40;
+        allow update: if (can(businessId, 'remitos.create')
+                           && resource.data.get('status', null) == 'pending'
+                           && request.resource.data.size() < 40
+                           && movesPedido())
                         || isAdmin();
         allow delete: if isAdmin();
       }
